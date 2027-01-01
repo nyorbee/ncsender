@@ -1,4 +1,4 @@
-NCSender v2.8.0
+NCSender v2.8.1
 
 New in this version:
 - Second way of sending: HTTPS, through the normal Nextcloud address - for use outside your home network. No SSH, no sudo, no extra ports: only the Nextcloud URL, user name and an app password
@@ -7,6 +7,8 @@ New in this version:
 - Interrupted HTTPS uploads can be continued (within 24 h)
 - Warning when the file lies in a folder synced by the official Nextcloud client
 - Nextcloud URL and app password moved to the NEXTCLOUD panel; website link under the logo
+- New program icon
+- Share links window scales with the display scaling (buttons and columns were cut off at 125-200 %)
 
-Download NCSender.exe below. SHA-256: <paste the output of:  certutil -hashfile NCSender.exe SHA256 >
+Download NCSender.exe below. SHA-256: 22e3d767cf5e77fe2eb6d203a3d8f0ab5c3a24eb73a80fbd9e5f3b43c63ef687
 The exe is not code-signed; Windows SmartScreen / antivirus may warn about it (false positive).
