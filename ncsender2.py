@@ -10,6 +10,7 @@ Changes from v33:
 - Nextcloud URL and NC app password moved from SHARE LINK to NEXTCLOUD (both ways use them)
 - Website link under the logo
 - Progress and messages also work with Tk 9 (newer Python versions)
+- Share links window scales with the display scaling (columns and buttons were cut off at 150-200 %)
 Changes in v33 (from v32):
 - SSH host key verification is back (it was in v18 and got lost): the first connection to a
   server asks you to confirm its fingerprint and remembers it
@@ -2884,6 +2885,8 @@ class _Uploader:
         return rows
 
     def _open_links_browser(self, creds):
+        # everything fixed in pixels below is multiplied by the display scaling (100 % = 1.0)
+        sc = max(1.0, float(self.tk.call("tk", "scaling")) / (96 / 72))
         win = tk.Toplevel(self)
         win.title("Share links")
         win.configure(bg=BG)
@@ -2893,7 +2896,7 @@ class _Uploader:
 
         style = ttk.Style()
         style.configure("Links.Treeview", background=BG3, fieldbackground=BG3, foreground=FG,
-                        rowheight=24, borderwidth=0, font=FONT_SM)
+                        rowheight=int(24 * sc), borderwidth=0, font=FONT_SM)
         style.map("Links.Treeview", background=[("selected", ACCENT)],
                   foreground=[("selected", "white")])
         style.configure("Links.Treeview.Heading", background=BG2, foreground=FG2,
@@ -2933,7 +2936,7 @@ class _Uploader:
                                   ("expires", "Expires", 108, "w"), ("pw", "🔒", 34, "center"),
                                   ("url", "Link", 300, "w")):
             tree.heading(c, text=title)
-            tree.column(c, width=wd, anchor=anc, stretch=(c in ("path", "url")))
+            tree.column(c, width=int(wd * sc), anchor=anc, stretch=(c in ("path", "url")))
         tree.grid(row=0, column=0, sticky="nsew")
         sb = tk.Scrollbar(tf, command=tree.yview, bg=BG3)
         sb.grid(row=0, column=1, sticky="ns")
@@ -3129,11 +3132,12 @@ class _Uploader:
         tree.bind("<Return>", copy_selected)
         win.bind("<Control-c>", copy_selected)
 
-        win.geometry("960x470")
-        win.minsize(820, 300)
         win.update_idletasks()
         sw, sh = win.winfo_screenwidth(), win.winfo_screenheight()
-        win.geometry(f"960x470+{(sw - 960) // 2}+{(sh - 470) // 2}")
+        ww = min(max(int(960 * sc), win.winfo_reqwidth() + 20), sw - 40)
+        wh = min(int(470 * sc), sh - 80)
+        win.minsize(min(int(820 * sc), ww), int(300 * sc))
+        win.geometry(f"{ww}x{wh}+{(sw - ww) // 2}+{(sh - wh) // 2}")
         ent.focus_set()
         load()
 
