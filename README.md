@@ -1,6 +1,6 @@
 # Nextcloud SFTP Uploader (ncsender)
 
-A desktop GUI tool for uploading large files and folders directly to a Nextcloud server via SSH/SFTP – bypassing WebDAV limitations, chunking timeouts, and Cloudflare restrictions.
+A desktop GUI tool for uploading large files and folders to a Nextcloud server. At home it sends them directly over SSH/SFTP; from anywhere else it can use the normal Nextcloud address (HTTPS) and copes with the timeouts that break big uploads behind Cloudflare.
 
 Built for home lab setups where the official Nextcloud desktop client struggles with very large files (10 GB+).
 
@@ -18,10 +18,14 @@ The official Nextcloud desktop client uses WebDAV chunked uploads. When a file i
 
 This tool avoids that problem entirely by sending files **directly over SSH/SFTP** into a temp directory on the server. When that directory is on the same filesystem as the Nextcloud data, the final move is an **atomic kernel rename** (`mv`) – instantaneous regardless of file size – followed by a `files:scan` to register the files in Nextcloud's database.
 
+Away from home, where SSH is not reachable, choose **HTTPS**. It uses chunks too, but when the connection drops during assembly it does not start over: it leaves the chunks alone, waits until the server is done, and then reads pieces of the finished file back to check that it is complete.
+
 ---
 
 ## Features
 
+- **Two ways of sending**: *SFTP* (home network, fastest) and *HTTPS* (from anywhere, through the Nextcloud URL; no SSH, no sudo, no extra ports)
+- HTTPS: survives dropped connections, continues an interrupted upload (within 24 h), verifies the file on the server, and warns if the file lies in a folder synced by the official client
 - Upload files and folders of any size (tested with 120 GB+); drag & drop onto the window
 - **Public share link right after the upload** – custom token (`/s/mylink`), link password, expiry, label; the token is verified (read back and tested) and the link is copied to the clipboard
 - **Browse all existing public share links** of your Nextcloud user (also ones made in the browser): filter, sort, copy again, **edit** (token, password, expiry, label) or **delete** (stop sharing) one or many at once
@@ -58,6 +62,7 @@ No installation required – just run the exe.
 - No Python or additional software needed (for the exe)
 
 ### Server
+For **HTTPS** you only need the Nextcloud URL, your user name and an **app password** (Settings → Security). Everything below is for **SFTP**:
 - Linux with SSH access
 - Nextcloud installed (tested with Nextcloud 29–33)
 - User with `sudo` access
@@ -70,8 +75,10 @@ No installation required – just run the exe.
 
 ## Configuration
 
-Fill in the fields in the GUI:
+Fill in the fields in the GUI (for HTTPS only Nextcloud URL, NC User, NC app password and Target folder):
 
+- **Send via** – *SFTP* or *HTTPS*; the choice is remembered
+- **Nextcloud URL** – e.g. `https://cloud.example.com`; **NC app password** – from Nextcloud Settings → Security (needed for HTTPS, share links and the folder picker)
 - **Host** – SSH server IP or hostname, e.g. `192.168.1.100` (on the first connection you will be asked to confirm the server's fingerprint)
 - **Port** – SSH port, default `22`
 - **SSH User** – your Linux username
@@ -82,15 +89,17 @@ Fill in the fields in the GUI:
 - **occ path** – path to the Nextcloud occ script, e.g. `/var/www/html/nextcloud/occ`
 - **Target folder** – destination folder inside Nextcloud, e.g. `/Downloads`
 - **Server temp dir** – where files are uploaded first; use a folder on disk, not tmpfs (see Requirements)
-- **Share link panel** – Nextcloud URL (e.g. `https://cloud.example.com`), NC app password, and optional link password, expiry (days), label and custom token. Only the Nextcloud URL and the app password are remembered. **Browse share links** lists, edits and deletes existing links.
+- **Share link panel** – optional link password, expiry (days), label and custom token (not remembered). **Browse share links** lists, edits and deletes existing links.
 
-Use **Test connection** to check SSH and the sudo password.
+Use **Test connection** to check SSH and the sudo password (or, with HTTPS, the address and the app password).
 
 Tick **Remember login credentials** and/or **Remember sudo password** to keep them in the system keyring between sessions. If the PC has no keyring, passwords are not saved.
 
 ---
 
 ## How it works
+
+SFTP:
 
 ```
 Windows                          Linux Server
@@ -114,25 +123,27 @@ sudo script ─────────────────► mv → /nextc
 ✓ Done – file visible in Nextcloud
 ```
 
+HTTPS: files up to 50 MB are sent in one request. Bigger ones go in 50 MB chunks (Cloudflare's free plan refuses requests over 100 MB), then the server joins them. If the answer does not arrive (Cloudflare gives up after 100 s), the program keeps checking every few seconds until the server has finished, and then compares eight pieces of the file, including the very end, with the original.
+
 ---
 
 ## Comparison with official Nextcloud client
 
 **Protocol**
 - Official client: WebDAV (chunked upload)
-- This tool: SSH/SFTP
+- This tool: SSH/SFTP or HTTPS (WebDAV chunked upload)
 
 **Works through Cloudflare Tunnel**
 - Official client: ✗ – times out during chunk assembly (MOVE phase)
-- This tool: ✓ – each SFTP transfer is a direct TCP connection, no HTTP timeouts
+- This tool: ✓ – HTTPS mode waits for the server instead of sending again (SSH itself does not pass through Cloudflare)
 
 **File size limit**
 - Official client: ~10–20 GB in practice
-- This tool: no limit set by the tool (tested with 120 GB+)
+- This tool: SFTP no limit set by the tool (tested with 120 GB+); HTTPS up to about 900 GB in theory
 
 **Requires SSH access to server**
 - Official client: ✗
-- This tool: ✓ – needs SSH login and sudo
+- This tool: only for SFTP (SSH login and sudo); HTTPS needs just an app password
 
 **Auto-sync**
 - Official client: ✓ – monitors folders and syncs automatically
@@ -152,6 +163,12 @@ Logs are written to your home folder (`C:\Users\<you>\`):
 
 **`Bad message` or `Socket closed` on folder upload**
 Already handled – the tool opens a fresh SFTP session for each file. If it still happens, open an Issue with the log.
+
+**HTTPS: "The server is joining the file…" takes minutes**
+Normal for files of several GB. Do not send the file again. If you close the program, send the same file later – it will notice that the server has finished, or continue.
+
+**HTTPS: `the file on the server is damaged or cut off`**
+Something interfered while the server was joining the file, for example the official client sending the same file. Keep the original and send it again from a folder that is not synced.
 
 **`Not enough free space`**
 Choose another **Server temp dir** on a bigger disk.
@@ -175,7 +192,7 @@ Enter the key passphrase. PuTTY `.ppk` keys must be converted to OpenSSH format 
 
 ## Security notes
 
-- Passwords (SSH, key passphrase, sudo) are saved only if you tick the "Remember" boxes, and then **only in the system keyring**. The settings file `~/.nextcloud_sftp_uploader.json` (in your user folder) contains host, user and paths, but no passwords.
+- Passwords (SSH, key passphrase, sudo, NC app password) are saved only if you tick the "Remember" boxes, and then **only in the system keyring**. The settings file `~/.nextcloud_sftp_uploader.json` (in your user folder) contains host, user and paths, but no passwords.
 - The sudo password is sent to `sudo` through a pseudo-terminal on the SSH connection.
 - Temp files are created in the temp dir with `chmod 700` (owner-only access); the directory name includes 16 random hex characters.
 - **SSH host key verification.** The first time you connect to a server, the program shows its fingerprint (SHA256, same format as `ssh-keygen -lf`) and asks you to confirm it. The key is remembered in `~/.nextcloud_sftp_uploader_known_hosts`. If the key of a known server ever changes, the connection is stopped with a warning **before any password is sent**; you can then trust the new key (e.g. after reinstalling the server) or abort. To forget a server, delete its line from that file.

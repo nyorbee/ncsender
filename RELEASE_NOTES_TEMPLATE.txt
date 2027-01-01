@@ -1,14 +1,12 @@
-NCSender v2.7.0
+NCSender v2.8.0
 
 New in this version:
-- Public share link right after upload: custom token, link password, expiry, label; the token is verified and the link is copied to the clipboard
-- "Browse share links": list all existing public links of your Nextcloud user, copy, edit (token, password, expiry, label) or delete them
-- Share a file or folder that is already on the server
-- "Browse..." next to Target folder: choose the destination from a list of your Nextcloud folders
-- Logo banner: left half opens Facebook, right half opens GitHub
-- Server temp dir must be on disk (not tmpfs) for very large files
-- SSH host key verification: confirm the server's fingerprint on first connection; the connection is stopped before any password is sent if the key ever changes
-- The window size is remembered
+- Second way of sending: HTTPS, through the normal Nextcloud address - for use outside your home network. No SSH, no sudo, no extra ports: only the Nextcloud URL, user name and an app password
+- Big files over HTTPS: if the connection is dropped while the server joins the chunks (Cloudflare: after 100 s), the program waits for the server instead of sending everything again
+- Every big file sent over HTTPS is checked on the server, so a cut-off file is not reported as done
+- Interrupted HTTPS uploads can be continued (within 24 h)
+- Warning when the file lies in a folder synced by the official Nextcloud client
+- Nextcloud URL and app password moved to the NEXTCLOUD panel; website link under the logo
 
 Download NCSender.exe below. SHA-256: <paste the output of:  certutil -hashfile NCSender.exe SHA256 >
 The exe is not code-signed; Windows SmartScreen / antivirus may warn about it (false positive).

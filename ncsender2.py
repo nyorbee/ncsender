@@ -1,7 +1,16 @@
 #!/usr/bin/env python3
 """
-Nextcloud SFTP Uploader v33 (built on v32)
-Changes from v32:
+Nextcloud SFTP Uploader v34 (built on v33)
+Changes from v33:
+- Second way of sending: HTTPS, through the normal Nextcloud address, for use outside the home
+  network (no SSH and no sudo needed, only NC User + NC app password). Big files go in chunks;
+  if the connection is dropped while the server joins them (Cloudflare: after 100 s), the
+  program waits for the server instead of sending everything again, and then reads pieces of
+  the finished file back to make sure it is complete. Interrupted uploads can be continued.
+- Nextcloud URL and NC app password moved from SHARE LINK to NEXTCLOUD (both ways use them)
+- Website link under the logo
+- Progress and messages also work with Tk 9 (newer Python versions)
+Changes in v33 (from v32):
 - SSH host key verification is back (it was in v18 and got lost): the first connection to a
   server asks you to confirm its fingerprint and remembers it
   (~/.nextcloud_sftp_uploader_known_hosts); if the key of a known server ever changes, the
@@ -89,7 +98,7 @@ Changes in v11 (from v10):
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox
 import threading
-import os, sys, json, time, socket, secrets, io, re, base64, hashlib
+import os, sys, json, time, socket, secrets, io, re, base64, hashlib, queue
 
 CONFIG_FILE = os.path.join(os.path.expanduser("~"), ".nextcloud_sftp_uploader.json")
 KR_SERVICE  = "NextcloudSFTPUploader"
@@ -202,6 +211,7 @@ def kr_delete(name):
 
 FACEBOOK_URL = "https://www.facebook.com/ajtiguy"
 GITHUB_URL   = "https://github.com/nyorbee"
+WEBSITE_URL  = "https://itguy.com.pl"
 
 LOG_FILE = os.path.join(os.path.expanduser("~"), "NCSender_upload.log")
 KNOWN_HOSTS_FILE = os.path.join(os.path.expanduser("~"), ".nextcloud_sftp_uploader_known_hosts")
@@ -252,8 +262,509 @@ class SSLVerifyError(Exception):
     pass
 
 
+# ── HTTPS upload (through Nextcloud itself, works from anywhere) ─────────────
+#
+# Used outside the home network, where SSH is not reachable. Big files go up in chunks, then the
+# server joins them. Joining a few GB takes minutes, and a proxy (Cloudflare: 100 s) may drop the
+# connection meanwhile although the server carries on. So after a dropped connection this code
+#   - never sends the file again and never touches the chunks,
+#   - keeps asking the server whether it is done,
+#   - and only reports success after reading pieces of the finished file back and comparing them.
+
+HTTPS_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/124.0 Safari/537.36 NCSenderz/1.0")
+RESUME_FILE = os.path.join(os.path.expanduser("~"), ".nextcloud_sftp_uploader_resume.json")
+
+
+class UploadCancelled(Exception):
+    pass
+
+
+class HttpFail(Exception):
+    """HTTP error. from_nextcloud: Nextcloud itself answered (not a proxy in between)."""
+    def __init__(self, code, msg="", from_nextcloud=False):
+        self.code, self.msg, self.from_nextcloud = code, msg, from_nextcloud
+        super().__init__(f"HTTP {code}" + (f": {msg}" if msg else ""))
+
+
+class NetFail(Exception):
+    """No answer: connection dropped, timed out or could not be made."""
+
+
+class _FilePart:
+    """Reads one part of a local file for an HTTP request body, reporting progress."""
+    def __init__(self, fh, offset, length, on_read, cancelled):
+        self.fh, self.left, self.on_read, self.cancelled = fh, length, on_read, cancelled
+        fh.seek(offset)
+
+    def read(self, n=-1):
+        if self.cancelled():
+            raise UploadCancelled()
+        want = self.left if n is None or n < 0 else min(max(n, 262144), self.left)
+        if want <= 0:
+            return b""
+        data = self.fh.read(want)
+        if not data:
+            raise FileChanged("the file got shorter while it was being sent")
+        self.left -= len(data)
+        self.on_read(len(data))
+        return data
+
+
+class FileChanged(Exception):
+    pass
+
+
+class HttpsSender:
+    CHUNK       = 50 * 1024 * 1024        # Cloudflare (free plan) refuses requests over 100 MB
+    MAX_CHUNK   = 95 * 1024 * 1024
+    MAX_CHUNKS  = 10000                   # Nextcloud's limit
+    TRIES       = 8                       # per chunk
+    POLL_EVERY  = 5                       # s between "is it joined yet?"
+    MOVE_TIMEOUT = 180                    # s to wait for the answer itself, then just keep asking
+    SAMPLE      = 65536
+
+    def __init__(self, url, user, app_pw, ssl_ctx, cancel_flag, on_progress, on_status, log):
+        import urllib.parse
+        self.quote   = urllib.parse.quote
+        self.base    = url.rstrip("/")
+        self.user    = user
+        self.auth    = "Basic " + base64.b64encode(f"{user}:{app_pw}".encode()).decode()
+        self.ssl_ctx = ssl_ctx            # function(mode) -> SSLContext
+        self.cancel  = cancel_flag
+        self.progress, self.status, self.log = on_progress, on_status, log
+        self.ctx     = None
+        self.made    = set()              # folders known to exist
+
+    # ── HTTP ──
+
+    def _check_cancel(self):
+        if self.cancel.is_set():
+            raise UploadCancelled()
+
+    def _sleep(self, s):
+        if self.cancel.wait(s):
+            raise UploadCancelled()
+
+    def _req(self, method, url, body=None, length=None, headers=None, timeout=60, limit=None):
+        """Returns (status, headers, data). Raises HttpFail / NetFail / SSLVerifyError."""
+        import urllib.request, urllib.error, http.client, ssl
+        req = urllib.request.Request(url, data=body, method=method)
+        req.add_header("Authorization", self.auth)
+        req.add_header("User-Agent", HTTPS_UA)
+        for k, v in (headers or {}).items():
+            req.add_header(k, v)
+        if length is not None:
+            req.add_header("Content-Length", str(length))
+            req.add_header("Content-Type", "application/octet-stream")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout, context=self.ctx) as r:
+                return r.status, r.headers, r.read(limit) if limit else r.read()
+        except urllib.error.HTTPError as e:
+            try:
+                raw = e.read(65536) or b""
+            except Exception:
+                raw = b""
+            txt = raw.decode("utf-8", errors="replace")
+            m   = re.search(r"<s:message>(.*?)</s:message>", txt, re.S)
+            nc  = "sabredav.org" in txt
+            msg = (m.group(1) if m else re.sub(r"<(style|script).*?</\1>|<[^>]+>", " ", txt, flags=re.S))
+            msg = re.sub(r"\s+", " ", msg).strip()[:200]
+            self.log(f"HTTPS {method} {self._short(url)} -> HTTP {e.code} {msg}")
+            raise HttpFail(e.code, msg, nc)
+        except (UploadCancelled, FileChanged):
+            raise
+        except (OSError, http.client.HTTPException) as e:      # URLError and timeouts are OSError
+            reason = getattr(e, "reason", e)
+            if isinstance(reason, ssl.SSLCertVerificationError):
+                raise SSLVerifyError(str(reason))
+            self.log(f"HTTPS {method} {self._short(url)} -> no answer: {reason!r}")
+            raise NetFail(str(reason) or type(reason).__name__)
+
+    def _short(self, url):
+        return url[len(self.base):]
+
+    @staticmethod
+    def _transient(e):
+        return isinstance(e, NetFail) or (isinstance(e, HttpFail) and
+                (e.code in (408, 425, 429) or (e.code >= 500 and e.code not in (501, 507))))
+
+    def _req_retry(self, *a, **k):
+        for n in range(self.TRIES):
+            self._check_cancel()
+            try:
+                return self._req(*a, **k)
+            except (NetFail, HttpFail) as e:
+                if not self._transient(e) or n == self.TRIES - 1:
+                    raise
+                self._sleep(min(2 ** n, 30))
+
+    def _files_url(self, rel):
+        return f"{self.base}/remote.php/dav/files/{self.quote(self.user)}/" + self.quote(rel.strip("/"))
+
+    def _session_url(self, sid):
+        return f"{self.base}/remote.php/dav/uploads/{self.quote(self.user)}/{sid}"
+
+    def _propfind(self, url, depth, props):
+        import xml.etree.ElementTree as ET
+        import urllib.parse
+        body = ('<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop>' +
+                "".join(f"<d:{p}/>" for p in props) + "</d:prop></d:propfind>").encode()
+        try:
+            _, _, raw = self._req_retry("PROPFIND", url, body,
+                                        headers={"Depth": str(depth), "Content-Type": "application/xml"})
+        except HttpFail as e:
+            if e.code == 404:
+                return None
+            raise
+        ns, out = {"d": "DAV:"}, []
+        for resp in ET.fromstring(raw).findall("d:response", ns):
+            row = {p: resp.findtext(f".//d:{p}", "", ns) for p in props}
+            row["name"] = urllib.parse.unquote(resp.findtext("d:href", "", ns)).rstrip("/").rsplit("/", 1)[-1]
+            out.append(row)
+        return out
+
+    # ── Public steps ──
+
+    def connect(self):
+        """Checks the address, certificate and login. Returns free quota in bytes or None."""
+        last = None
+        for mode in ("default", "certifi"):
+            try:
+                self.ctx = self.ssl_ctx(mode)
+            except Exception:
+                continue                              # certifi not installed
+            try:
+                rows = self._propfind(self._files_url(""), 0, ["quota-available-bytes"])
+            except SSLVerifyError as e:
+                last = e
+                continue
+            except HttpFail as e:
+                if e.code == 401:
+                    raise Exception("Nextcloud rejected the login. Check NC User and the NC app "
+                                    "password (with 2FA the normal password will not work).")
+                raise Exception(f"Nextcloud answered {e}")
+            except NetFail as e:
+                raise Exception(f"Cannot reach {self.base}: {e}")
+            except Exception as e:
+                raise Exception(f"{self.base} does not look like a Nextcloud address ({e})")
+            if rows is None:
+                raise Exception("Nextcloud files not found at this address (HTTP 404). Check the "
+                                "Nextcloud URL and NC User.")
+            try:
+                free = int(rows[0]["quota-available-bytes"])
+            except (ValueError, IndexError):
+                free = -1
+            return free if free >= 0 else None
+        raise Exception(f"The server's certificate could not be verified: {last}")
+
+    def mkdirs(self, rel_dir):
+        parts, cur = [p for p in rel_dir.split("/") if p], ""
+        for p in parts:
+            cur = f"{cur}/{p}"
+            if cur in self.made:
+                continue
+            try:
+                self._req_retry("MKCOL", self._files_url(cur))
+            except HttpFail as e:
+                if e.code != 405:                     # 405 = already there
+                    raise
+            self.made.add(cur)
+
+    def send(self, local, rel):
+        """Uploads one file to rel (path inside the user's files). Returns "sent" or "already"."""
+        st    = os.stat(local)
+        size, mtime = st.st_size, int(st.st_mtime)
+        self.mkdirs(rel.rsplit("/", 1)[0] if "/" in rel else "")
+        with open(local, "rb") as fh:
+            if size <= self.CHUNK:
+                self._send_whole(fh, size, mtime, rel)
+                self._unchanged(local, st)
+            elif self._send_chunked(local, fh, st, size, mtime, rel) == "already":
+                return "already"
+            if size >= 5 * 1024 * 1024:
+                self._verify(fh, size, rel)
+        return "sent"
+
+    # ── Internals ──
+
+    @staticmethod
+    def _unchanged(local, st):
+        now = os.stat(local)
+        if (now.st_size, now.st_mtime_ns) != (st.st_size, st.st_mtime_ns):
+            raise FileChanged("the file changed while it was being sent - send it again")
+
+    def _put(self, fh, offset, length, url, headers, what):
+        """PUT with retries; progress of a failed attempt is taken back."""
+        for n in range(self.TRIES):
+            self._check_cancel()
+            sent = [0]
+
+            def on_read(k):
+                sent[0] += k
+                self.progress(k)
+            try:
+                return self._req("PUT", url, _FilePart(fh, offset, length, on_read, self.cancel.is_set)
+                                 if length else b"", length, headers, timeout=300)
+            except BaseException as e:
+                self.progress(-sent[0])
+                if (not isinstance(e, (NetFail, HttpFail)) or n == self.TRIES - 1
+                        or not (self._transient(e) or getattr(e, "code", 0) == 423)):
+                    raise
+                wait = min(2 ** n, 30)
+                self.status(f"{what}: connection problem ({e}), trying again in {wait}s "
+                            f"({n + 2}/{self.TRIES})…")
+                self._sleep(wait)
+
+    def _send_whole(self, fh, size, mtime, rel):
+        self._put(fh, 0, size, self._files_url(rel), {"X-OC-Mtime": str(mtime)}, "Sending")
+
+    def _send_chunked(self, local, fh, st, size, mtime, rel):
+        # bigger chunks for huge files (limit on their number); the layout depends on the size only
+        chunk = min(max(self.CHUNK, -(-size // self.MAX_CHUNKS)), self.MAX_CHUNK)
+        count = -(-size // chunk)
+        if count > self.MAX_CHUNKS:
+            raise Exception(f"file too big for HTTPS (max {human_size(self.MAX_CHUNK * self.MAX_CHUNKS)})")
+        # Same file + same destination = same session, so an interrupted upload can continue
+        sid   = "ncsender-" + hashlib.sha256(
+            f"{self.base}|{self.user}|{rel}|{size}|{st.st_mtime_ns}|{chunk}".encode()).hexdigest()[:32]
+        surl, dest = self._session_url(sid), {"Destination": self._files_url(rel)}
+
+        # Finished earlier (e.g. the program was closed while the server was joining)?
+        joining_since = self._pending_get(sid)
+        have = self._propfind(surl, 1, ["getcontentlength"])
+        if have is not None and joining_since and time.time() - joining_since < self._budget(size):
+            self.log(f"HTTPS {sid}: the server may still be joining this file, waiting")
+            self.progress(size)
+            self._wait_joined(surl, sid, size, joining_since)
+            have = self._propfind(surl, 1, ["getcontentlength"])
+            self.progress(-size)
+        if have is None and self._on_server(fh, size, mtime, rel):
+            self._pending_set(sid, None)
+            self.progress(size)
+            return "already"
+
+        sizes = {}
+        if have is None:
+            self._req_retry_mkcol(surl, dest)
+        else:
+            for row in have:
+                try:
+                    sizes[row["name"]] = int(row["getcontentlength"])
+                except ValueError:
+                    pass                              # the session folder itself / .file
+        wanted = {f"{i + 1:05d}": (i * chunk, min(chunk, size - i * chunk)) for i in range(count)}
+        for name in list(sizes):
+            if name.isdigit() and name not in wanted:
+                self._req_retry("DELETE", f"{surl}/{name}")
+
+        done = [n for n, (_, ln) in wanted.items() if sizes.get(n) == ln]
+        if done:
+            self.log(f"HTTPS {sid}: continuing, {len(done)}/{count} chunks already on the server")
+            self.progress(sum(wanted[n][1] for n in done), resumed=True)
+        done = set(done)
+        for name, (off, ln) in wanted.items():
+            if name not in done:
+                self._put(fh, off, ln, f"{surl}/{name}",
+                          dict(dest, **{"OC-Total-Length": str(size)}), f"Part {int(name)}/{count}")
+        self._unchanged_or_drop(local, st, surl)
+        self._join(surl, sid, size, mtime, dest)
+        return "sent"
+
+    def _req_retry_mkcol(self, surl, dest):
+        try:
+            self._req_retry("MKCOL", surl, headers=dest)
+        except HttpFail as e:
+            if e.code != 405:
+                raise
+
+    def _unchanged_or_drop(self, local, st, surl):
+        try:
+            self._unchanged(local, st)
+        except FileChanged:
+            try:
+                self._req("DELETE", surl)             # nothing is being joined yet - safe to remove
+            except Exception:
+                pass
+            raise
+
+    @staticmethod
+    def _budget(size):
+        """How long the server may keep joining before we give up waiting (slow disk: 5 MB/s)."""
+        return 600 + size / 5e6
+
+    def _join(self, surl, sid, size, mtime, dest):
+        """Asks the server to join the chunks - and then waits for it, whatever the connection does."""
+        headers = dict(dest, **{"OC-Total-Length": str(size), "X-OC-Mtime": str(mtime)})
+        t0, n = time.time(), 0
+        while n < 4:
+            self._check_cancel()
+            self._pending_set(sid, time.time())
+            box = {}
+
+            def move():
+                try:
+                    box["ok"] = self._req("MOVE", surl + "/.file", headers=headers,
+                                          timeout=self.MOVE_TIMEOUT)
+                except BaseException as e:
+                    box["err"] = e
+            th = threading.Thread(target=move, daemon=True)
+            th.start()
+            while th.is_alive():
+                self._joining_status(t0)
+                th.join(1)
+                self._check_cancel()
+            err = box.get("err")
+            if err is None or (isinstance(err, HttpFail) and err.code == 404 and
+                               self._propfind(surl, 0, ["resourcetype"]) is None):
+                self._pending_set(sid, None)          # joined (404: an earlier request did it)
+                return
+            if isinstance(err, HttpFail) and err.code == 423:
+                # locked: somebody else (official client?) is writing this file, or an earlier join runs
+                if time.time() - t0 > self._budget(size):
+                    raise err
+                if self._wait_joined(surl, sid, size, t0, limit=30, t0=t0):
+                    return
+                continue                              # does not count as a try
+            n += 1
+            if isinstance(err, HttpFail) and (err.from_nextcloud or not self._transient(err)):
+                # a real answer from Nextcloud: joining failed, the chunks are still there
+                if n < 3 and self._transient(err):
+                    self._sleep(5)
+                    continue
+                self._pending_set(sid, None)
+                raise err
+            if not self._transient(err):
+                raise err
+            # Connection dropped (Cloudflare 524 etc.) - the server is still working. Just wait.
+            self.log(f"HTTPS {sid}: connection dropped while joining ({err}), waiting for the server")
+            if self._wait_joined(surl, sid, size, t0, t0=t0):
+                return
+            self.log(f"HTTPS {sid}: not joined in time, asking again")
+        raise Exception("the server did not finish joining the file. The sent parts stay there for "
+                        "24 h - press SEND again to continue without sending them again")
+
+    def _joining_status(self, t0):
+        el = int(time.time() - t0)
+        self.status(f"All sent. The server is joining the file… {el // 60}m {el % 60:02d}s "
+                    f"(big files take a few minutes, do not send it again)", busy=True)
+
+    def _wait_joined(self, surl, sid, size, since, limit=None, t0=None):
+        """True when the chunk folder is gone = Nextcloud finished (it removes it as the last step)."""
+        end, last = (time.time() + limit) if limit else (since + self._budget(size)), 0.0
+        while time.time() < end:
+            self._check_cancel()
+            self._joining_status(t0 or since)
+            if time.time() - last >= self.POLL_EVERY:
+                last = time.time()
+                try:
+                    if self._propfind(surl, 0, ["resourcetype"]) is None:
+                        self._pending_set(sid, None)
+                        return True
+                except (HttpFail, NetFail):
+                    pass                              # offline for a moment - keep waiting
+            self._sleep(1)
+        return False
+
+    def _stat(self, rel):
+        rows = self._propfind(self._files_url(rel), 0, ["getcontentlength", "getlastmodified"])
+        if not rows:
+            return None
+        import email.utils
+        try:
+            return (int(rows[0]["getcontentlength"]),
+                    int(email.utils.parsedate_to_datetime(rows[0]["getlastmodified"]).timestamp()))
+        except (ValueError, TypeError):
+            return None
+
+    def _on_server(self, fh, size, mtime, rel):
+        """True if exactly this file is already at the destination."""
+        if self._stat(rel) != (size, mtime):
+            return False
+        try:
+            self._verify(fh, size, rel)
+            return True
+        except IncompleteFile:
+            return False
+
+    def _verify(self, fh, size, rel):
+        """Reads pieces of the file back from the server (start, 6 in between, the very end) and
+        compares them. The size alone is not enough: Nextcloud may report the full size of a
+        file that is cut off on its disk."""
+        self.status("Checking the file on the server…", busy=True)
+        st = self._stat(rel)
+        if not st or st[0] != size:
+            raise IncompleteFile(f"the server has {st[0] if st else 'no file'} instead of {size} bytes")
+        n = min(self.SAMPLE, size)
+        offs = sorted({max(0, min(size - n, int((size - n) * i / 7))) for i in range(8)})
+        for k, off in enumerate(offs):
+            self.status(f"Checking the file on the server… {int(k / len(offs) * 100)}%", busy=True)
+            fh.seek(off)
+            mine = fh.read(n)
+            for attempt in range(3):
+                try:
+                    code, _, got = self._req("GET", self._files_url(rel), timeout=120, limit=n + 1,
+                                             headers={"Range": f"bytes={off}-{off + n - 1}"})
+                except (HttpFail, NetFail) as e:
+                    code, got = 0, str(e)
+                if code == 206 and got == mine:
+                    break
+                self._sleep(2)
+            else:
+                raise IncompleteFile(f"the file on the server is damaged or cut off (checked at "
+                                     f"{human_size(off)})" + (f": {got}" if code == 0 else ""))
+
+    # remembers when joining was requested, so that a restarted program does not ask twice
+
+    @staticmethod
+    def _pending_load():
+        try:
+            with open(RESUME_FILE, encoding="utf-8") as f:
+                d = json.load(f)
+            return {k: v for k, v in d.items() if time.time() - float(v) < 2 * 86400}
+        except Exception:
+            return {}
+
+    def _pending_get(self, sid):
+        return self._pending_load().get(sid)
+
+    def _pending_set(self, sid, when):
+        d = self._pending_load()
+        if when is None:
+            if sid not in d:
+                return
+            d.pop(sid)
+        else:
+            d[sid] = when
+        try:
+            with open(RESUME_FILE, "w", encoding="utf-8") as f:
+                json.dump(d, f)
+        except Exception:
+            pass
+
+
+class IncompleteFile(Exception):
+    pass
+
+
+def in_synced_folder(path):
+    """Folder synced by the official Nextcloud client that contains path, or None."""
+    d = path if os.path.isdir(path) else os.path.dirname(path)
+    while True:
+        try:
+            if any(re.fullmatch(r"\._?sync_.*\.db", f) for f in os.listdir(d)):
+                return d
+        except OSError:
+            pass
+        up = os.path.dirname(d)
+        if up == d:
+            return None
+        d = up
+
+
 class _Uploader:
     def __init__(self):
+        self._from_threads = queue.Queue()
         super().__init__()
         self.withdraw()          # keep hidden until fully built and sized
         self.title("Nextcloud SFTP Uploader")
@@ -281,6 +792,8 @@ class _Uploader:
         self.remember_var      = tk.BooleanVar(value=self.cfg.get("remember", False))
         self.remember_sudo_var = tk.BooleanVar(value=self.cfg.get("remember_sudo", False))
         self.auth_var          = tk.StringVar(value="password")   # "password" | "key"
+        self.mode_var          = tk.StringVar(value="sftp")       # "sftp" | "https"
+        self._ssh_only         = []       # widgets that only matter for SFTP
         self._active_chan      = None
         self._min_h            = 0
         self._kr_acct          = ""
@@ -291,10 +804,32 @@ class _Uploader:
         self._migrate_plaintext()
         self._load_saved()
         self._on_auth_change(initial=True)
+        self._on_mode_change(initial=True)
         self._fit_window()
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.deiconify()
         self.after(150, self._show_startup_msg)
+        self._run_from_threads()
+
+    def after(self, ms, func=None, *args):
+        """Like Tk's after(), but safe to call from worker threads: with Tk 9 (newer Python versions)
+        such calls may never run, so they go through a queue read by the window's own thread."""
+        if func is not None and threading.current_thread() is not threading.main_thread():
+            self._from_threads.put((func, args))
+            return None
+        return super().after(ms, func, *args)
+
+    def _run_from_threads(self):
+        try:
+            for _ in range(200):
+                func, args = self._from_threads.get_nowait()
+                try:
+                    func(*args)
+                except Exception:
+                    self.report_callback_exception(*sys.exc_info())
+        except queue.Empty:
+            pass
+        self.after(30, self._run_from_threads)
 
     # ── Layout ───────────────────────────────────────────────────────────────
 
@@ -366,7 +901,19 @@ class _Uploader:
     def _reset_buttons(self):
         self.btn_send.configure(state="normal")
         self.btn_cancel.configure(state="disabled")
-        self.btn_cleanup.configure(state="normal")
+        self.btn_cleanup.configure(state="disabled" if self._https() else "normal")
+        for b in self.mode_btns:
+            b.configure(state="normal")
+        self._busy_bar(False)
+
+    def _busy_bar(self, on):
+        """Moving bar for stages where the server gives no percentage."""
+        if on and str(self.pbar["mode"]) != "indeterminate":
+            self.pbar.configure(mode="indeterminate", variable="")
+            self.pbar.start(15)
+        elif not on and str(self.pbar["mode"]) != "determinate":
+            self.pbar.stop()
+            self.pbar.configure(mode="determinate", variable=self.progress_var)
 
     @staticmethod
     def _logo_half(x, width):
@@ -442,15 +989,20 @@ class _Uploader:
         hdr.grid(row=0, column=0, sticky="ew", padx=16)
         tk.Label(hdr, text="⬆  NEXTCLOUD SFTP UPLOADER",
                  font=FONT_XL, bg=BG, fg=ACCENT).pack(side="left")
-        tk.Label(hdr, text="SFTP → files:scan",
-                 font=FONT_SM, bg=BG, fg=FG2).pack(side="left", padx=10)
 
         _logo_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "created.png")
         if os.path.exists(_logo_path):
             try:
                 img = tk.PhotoImage(file=_logo_path).subsample(4, 4)
                 self._logo_img = img
-                self._build_logo(hdr, img).pack(side="right", padx=(10, 0))
+                box = tk.Frame(hdr, bg=BG)
+                box.pack(side="right", padx=(10, 0))
+                self._build_logo(box, img).pack()
+                web = tk.Label(box, text="itguy.com.pl", font=FONT_SM, bg=BG, fg=FG2, cursor="hand2")
+                web.pack()
+                web.bind("<Button-1>", lambda e: self._open_url(WEBSITE_URL))
+                web.bind("<Enter>", lambda e: web.configure(fg=ACCENT))
+                web.bind("<Leave>", lambda e: web.configure(fg=FG2))
             except Exception:
                 pass
 
@@ -459,9 +1011,23 @@ class _Uploader:
         cols.columnconfigure(0, weight=1)
         cols.columnconfigure(1, weight=1)
 
-        self._section(cols, "🔑  SSH / SFTP", 0)
+        mode_f = tk.Frame(cols, bg=BG2)
+        mode_f.grid(row=0, column=0, columnspan=2, sticky="ew", padx=16, pady=(4, 0))
+        tk.Label(mode_f, text="Send via:", font=FONT, bg=BG2, fg=FG2).pack(
+            side="left", padx=(12, 8), pady=6)
+        self.mode_btns = []
+        for txt, val in (("SFTP – home network (fastest)", "sftp"),
+                         ("HTTPS – from anywhere", "https")):
+            rb = tk.Radiobutton(mode_f, text=txt, value=val, variable=self.mode_var,
+                                font=FONT, bg=BG2, fg=FG, selectcolor=BG3,
+                                activebackground=BG2, activeforeground=FG, cursor="hand2",
+                                command=self._on_mode_change)
+            rb.pack(side="left", padx=(0, 14))
+            self.mode_btns.append(rb)
+
+        self._section(cols, "🔑  SSH / SFTP", 1)
         ssh_f = tk.Frame(cols, bg=BG2)
-        ssh_f.grid(row=1, column=0, sticky="nsew", padx=(16, 6), pady=(0, 4))
+        ssh_f.grid(row=2, column=0, sticky="nsew", padx=(16, 6), pady=(0, 4))
         ssh_f.columnconfigure(1, weight=1)
 
         self.ssh_host_var  = tk.StringVar()
@@ -541,9 +1107,10 @@ class _Uploader:
                   relief="flat", bd=0, pady=4, cursor="hand2",
                   command=self._forget_saved).grid(row=0, column=1, sticky="ew", padx=(4, 0))
 
-        self._section(cols, "☁  NEXTCLOUD", 0, col=1)
+        self.ssh_f, self.ssh_btn_row = ssh_f, btn_row
+        self._section(cols, "☁  NEXTCLOUD", 1, col=1)
         right = tk.Frame(cols, bg=BG)
-        right.grid(row=1, column=1, sticky="nsew", padx=(6, 16), pady=(0, 4))
+        right.grid(row=2, column=1, sticky="nsew", padx=(6, 16), pady=(0, 4))
         nc_f = tk.Frame(right, bg=BG2)
         nc_f.pack(fill="x")
         nc_f.columnconfigure(1, weight=1)
@@ -562,19 +1129,26 @@ class _Uploader:
         self.share_days_var  = tk.StringVar()
         self.share_label_var = tk.StringVar()
 
-        self._field(nc_f, self.nc_user_var, 0, "NC User:")
-        self._field(nc_f, self.nc_data_var, 1, "data/ path:")
-        self._field(nc_f, self.nc_occ_var,  2, "occ path:")
-        self._field(nc_f, self.remote_var,  3, "Target folder:")
+        self._field(nc_f, self.nc_url_var,      0, "Nextcloud URL:")
+        self._field(nc_f, self.nc_user_var,     1, "NC User:")
+        self._field(nc_f, self.nc_app_pass_var, 2, "NC app password:", show="*")
+        self._field(nc_f, self.remote_var,      3, "Target folder:")
         tk.Button(nc_f, text="Browse…", font=FONT_SM, bg=BG3, fg=FG,
                   activebackground=ACCENT, activeforeground="white", relief="flat", bd=0,
                   padx=8, pady=2, cursor="hand2", command=self._browse_target).grid(
                   row=3, column=2, padx=(0, 12))
-        self._field(nc_f, self.tmp_var,     4, "Server temp dir:")
+        self._ssh_only += [
+            self._field(nc_f, self.nc_data_var, 4, "data/ path:"),
+            self._field(nc_f, self.nc_occ_var,  5, "occ path:"),
+            self._field(nc_f, self.tmp_var,     6, "Server temp dir:")]
+        for w in nc_f.grid_slaves(column=1):             # only Target folder has a button next to it
+            if int(w.grid_info()["row"]) != 3:
+                w.grid(columnspan=2)
 
-        tk.Label(nc_f, text='e.g. "/" or "/SHARE"',
-                 font=FONT_SM, bg=BG2, fg=FG2).grid(
-                 row=5, column=0, columnspan=2, sticky="w", padx=12, pady=(2, 6))
+        tk.Label(nc_f, text='target: e.g. "/" or "/SHARE"\n'
+                            "app password: NC Settings → Security",
+                 font=FONT_SM, bg=BG2, fg=FG2, justify="left").grid(
+                 row=7, column=0, columnspan=3, sticky="w", padx=12, pady=(2, 6))
 
         # ── Share link panel (right column, under NEXTCLOUD) ──
         tk.Label(right, text="🔗  SHARE LINK", font=("Consolas", 9, "bold"),
@@ -602,15 +1176,12 @@ class _Uploader:
         self.btn_browse.grid(row=3, column=0, sticky="ew", padx=12, pady=(0, 8))
         self.share_opts.grid(row=1, column=0, sticky="ew")
         self.share_opts.columnconfigure(1, weight=1)
-        self._field(self.share_opts, self.nc_url_var,      0, "Nextcloud URL:")
-        self._field(self.share_opts, self.nc_app_pass_var, 1, "NC app password:", show="*")
         self._field(self.share_opts, self.share_token_var, 2, "Custom token:")
         self._field(self.share_opts, self.share_pw_var,    3, "Link password:", show="*")
         self._field(self.share_opts, self.share_days_var,  4, "Expires in days:")
         self._field(self.share_opts, self.share_label_var, 5, "Link label:")
         tk.Label(self.share_opts,
-                 text="app password: NC Settings → Security\n"
-                      "token: a-z 0-9 - (admin must enable)\n"
+                 text="token: a-z 0-9 - (admin must enable)\n"
                       "empty field = default / random token",
                  font=FONT_SM, bg=BG2, fg=FG2, justify="left").grid(
                  row=6, column=0, columnspan=2, sticky="w", padx=12, pady=(2, 8))
@@ -654,7 +1225,8 @@ class _Uploader:
         pf.columnconfigure(0, weight=1)
 
         self.progress_var = tk.DoubleVar()
-        ttk.Progressbar(pf, variable=self.progress_var, maximum=100).grid(
+        self.pbar = ttk.Progressbar(pf, variable=self.progress_var, maximum=100)
+        self.pbar.grid(
             row=0, column=0, sticky="ew", padx=12, pady=(8, 4))
 
         info_row = tk.Frame(pf, bg=BG2)
@@ -701,6 +1273,40 @@ class _Uploader:
                                      relief="flat", bd=0, pady=9, cursor="hand2",
                                      command=self._start_cleanup)
         self.btn_cleanup.grid(row=0, column=2, sticky="ew", padx=(5, 0))
+
+    # ── SFTP / HTTPS switch ──────────────────────────────────────────────────
+
+    def _https(self):
+        return self.mode_var.get() == "https"
+
+    def _on_mode_change(self, initial=False):
+        """HTTPS needs only the Nextcloud fields, so the SSH ones are greyed out."""
+        state = "disabled" if self._https() else "normal"
+
+        def walk(w):
+            for c in w.winfo_children():
+                if c is self.ssh_btn_row:
+                    continue
+                if isinstance(c, (tk.Entry, tk.Button, tk.Radiobutton)):
+                    self._grey(c, state)
+                walk(c)
+        walk(self.ssh_f)
+        for w in self._ssh_only:
+            self._grey(w, state)
+        self.btn_send.configure(text="⬆  SEND VIA " + ("HTTPS" if self._https() else "SFTP"))
+        self.btn_cleanup.configure(state=state)
+        if not initial:
+            self._set_status("HTTPS: sends through the Nextcloud URL, works from any network. "
+                             "SSH and sudo are not used." if self._https() else
+                             "SFTP: sends straight to the server over SSH (home network).", FG2)
+            if self.remember_var.get():
+                self._save_cfg()
+
+    @staticmethod
+    def _grey(w, state):
+        w.configure(state=state)
+        if isinstance(w, tk.Entry):
+            w.configure(disabledbackground=BG2, disabledforeground="#475569")
 
     # ── Auth UI ──────────────────────────────────────────────────────────────
 
@@ -787,6 +1393,7 @@ class _Uploader:
             self.remote_var.set(c.get("remote",  "/"))
             self.tmp_var.set(c.get("tmp_dir", "/tmp"))
             self.nc_url_var.set(c.get("nc_url", ""))
+            self.mode_var.set("https" if c.get("send_via") == "https" else "sftp")
         else:
             self.ssh_port_var.set("22")
             self.nc_data_var.set("/var/www/html/nextcloud/data")
@@ -850,6 +1457,7 @@ class _Uploader:
                 "remote":      self.remote_var.get(),
                 "tmp_dir":     self.tmp_var.get(),
                 "nc_url":        self.nc_url_var.get(),
+                "send_via":      self.mode_var.get(),
             })
         if self.kr_ok:
             if rem:
@@ -879,7 +1487,7 @@ class _Uploader:
                 "keyring and the config file?\n\nHost, user and paths stay in the form."):
             return
         for acct in {self._kr_acct, self._acct()}:
-            if acct and acct != "@":
+            if acct:                     # "@" = HTTPS only, no SSH host/user filled in
                 self._kr_forget_acct(acct)
         self.remember_var.set(False)
         self.remember_sudo_var.set(False)
@@ -1334,7 +1942,40 @@ class _Uploader:
 
     # ── Connection test ──────────────────────────────────────────────────────
 
+    def _https_url(self):
+        """Nextcloud URL for HTTPS sending; None (with a message) if something is missing."""
+        url = self.nc_url_var.get().strip()
+        if not url or not self.nc_user_var.get().strip() or not self.nc_app_pass_var.get():
+            messagebox.showwarning("HTTPS", "Enter the Nextcloud URL, NC User and an NC app password "
+                                            "(NC Settings → Security).")
+            return None
+        if url.lower().startswith("http://"):
+            messagebox.showwarning("HTTPS", "The Nextcloud URL must start with https:// - otherwise "
+                                            "your password would travel unencrypted.")
+            return None
+        if not url.lower().startswith("https://"):
+            url = "https://" + url
+        return url.rstrip("/")
+
+    def _do_test_https(self, url, user, app_pw):
+        try:
+            free = HttpsSender(url, user, app_pw, self._ssl_ctx, self.cancel_flag,
+                               lambda *a, **k: None, lambda *a, **k: None, log_line).connect()
+            extra = f" Free quota: {human_size(free)}." if free is not None else ""
+            self.after(0, lambda: self._set_status(f"✓ HTTPS OK, login correct.{extra}", SUCCESS))
+            self._save_cfg()
+        except Exception as e:
+            self.after(0, lambda m=str(e): self._set_status(f"HTTPS error: {m}", ERROR))
+
     def _test_connection(self):
+        if self._https():
+            url = self._https_url()
+            if url:
+                self.cancel_flag.clear()
+                self._set_status("Testing HTTPS connection…", FG2)
+                threading.Thread(target=self._do_test_https, daemon=True, args=(
+                    url, self.nc_user_var.get().strip(), self.nc_app_pass_var.get())).start()
+            return
         self._set_status("Testing connection…", FG2)
         threading.Thread(target=self._do_test, daemon=True).start()
 
@@ -1477,22 +2118,43 @@ class _Uploader:
 
     # ── Upload ───────────────────────────────────────────────────────────────
 
+    def _sftp_form_ok(self):
+        if not self.ssh_host_var.get().strip():
+            messagebox.showwarning("Missing host", "Enter the SSH server address.")
+            return False
+        if self.auth_var.get() == "key" and not self.key_path_var.get().strip():
+            messagebox.showwarning("Missing key", "Select the private key file.")
+            return False
+        if not self.nc_user_var.get().strip():
+            messagebox.showwarning("Missing NC user", "Enter the Nextcloud username.")
+            return False
+        if not self.sudo_pass_var.get():
+            messagebox.showwarning("Missing sudo password",
+                                   "sudo password is required for mv/chown on the server.")
+            return False
+        return True
+
     def _start_upload(self):
         if not self.selected_paths:
             messagebox.showwarning("No files", "Select a file or folder.")
             return
-        if not self.ssh_host_var.get().strip():
-            messagebox.showwarning("Missing host", "Enter the SSH server address.")
-            return
-        if self.auth_var.get() == "key" and not self.key_path_var.get().strip():
-            messagebox.showwarning("Missing key", "Select the private key file.")
-            return
-        if not self.nc_user_var.get().strip():
-            messagebox.showwarning("Missing NC user", "Enter the Nextcloud username.")
-            return
-        if not self.sudo_pass_var.get():
-            messagebox.showwarning("Missing sudo password",
-                                   "sudo password is required for mv/chown on the server.")
+        https_url = None
+        if self._https():
+            https_url = self._https_url()
+            if not https_url:
+                return
+            for p in self.selected_paths:
+                synced = in_synced_folder(p)
+                if synced and not messagebox.askyesno(
+                        "Folder of the official client",
+                        f"{p}\n\nis inside a folder synced by the official Nextcloud client:\n{synced}"
+                        "\n\nThat client may send the same file at the same time and damage it. Better "
+                        "copy the file somewhere else (e.g. the Desktop) and send it from there.\n\n"
+                        "Send anyway?", icon="warning", default="no"):
+                    return
+                if synced:
+                    break
+        elif not self._sftp_form_ok():
             return
         self._share_cfg = None
         self._share_acc = []
@@ -1542,7 +2204,14 @@ class _Uploader:
         self.progress_var.set(0)
         self.speed_var.set("")
         self._save_cfg()
-        threading.Thread(target=self._do_upload, daemon=True).start()
+        for b in self.mode_btns:
+            b.configure(state="disabled")
+        if https_url:
+            threading.Thread(target=self._do_upload_https, daemon=True, args=(
+                https_url, self.nc_user_var.get().strip(), self.nc_app_pass_var.get(),
+                self.remote_var.get().replace("\\", "/").strip("/ "))).start()
+        else:
+            threading.Thread(target=self._do_upload, daemon=True).start()
 
     def _cancel(self):
         self.cancel_flag.set()
@@ -1809,6 +2478,113 @@ class _Uploader:
             notes = ["Share link skipped (files:scan did not finish)."]
         self.after(0, lambda n=len(ok_sftp), l=links, nt=notes, f=failed, sf=ssl_failed:
                    self._finish(n, total, errors, l, nt, f, sf))
+
+    def _do_upload_https(self, url, user, app_pw, remote):
+        try:
+            self._https_upload(url, user, app_pw, remote)
+        except UploadCancelled:
+            self.after(0, lambda: self.speed_var.set(""))
+            self.after(0, lambda: self.progress_var.set(0))
+            self.after(0, lambda: self._set_status(
+                "Cancelled. Parts of a big file already sent stay on the server for 24 h – "
+                "SEND the same file again to continue.", WARNING))
+            self.after(0, self._reset_buttons)
+        except Exception as e:
+            import traceback
+            log_line("HTTPS ERROR " + traceback.format_exc())
+            self.after(0, lambda: self.speed_var.set(""))
+            self.after(0, lambda m=str(e): self._set_status(f"HTTPS error: {m}", ERROR))
+            self.after(0, self._reset_buttons)
+
+    def _https_upload(self, url, user, app_pw, remote):
+        self.after(0, lambda: self._set_status("Connecting to Nextcloud…", FG2))
+        all_files = self._collect_files()
+        if not all_files:
+            self.after(0, lambda: self._set_status("No files found to send.", WARNING))
+            self.after(0, self._reset_buttons)
+            return
+        total       = len(all_files)
+        total_bytes = sum(os.path.getsize(f) for f, _ in all_files)
+        sent, cur   = [0], {"i": 0, "name": ""}
+        window, last_ui = [], [0.0]
+
+        def on_progress(delta, resumed=False):
+            sent[0] += delta
+            now = time.time()
+            if resumed or delta < 0:
+                window.clear()                        # do not count it as speed
+            if now - last_ui[0] < 0.2 and sent[0] < total_bytes and delta >= 0:
+                return
+            last_ui[0] = now
+            window.append((now, sent[0]))
+            window[:] = [(t, b) for t, b in window if now - t <= 5.0]
+            dt    = window[-1][0] - window[0][0]
+            speed = (window[-1][1] - window[0][1]) / dt if dt > 0.5 else 0
+            pct   = min(sent[0] / max(total_bytes, 1) * 100, 100)
+            eta   = int((total_bytes - sent[0]) / speed) if speed > 100 else 0
+            eta_s = (f"{eta // 3600}h {eta % 3600 // 60}m" if eta >= 3600 else
+                     f"{eta // 60}m {eta % 60}s" if eta >= 60 else f"{eta}s" if eta else "-")
+            label = (f"[{cur['i'] + 1}/{total}] {cur['name']}  {int(pct)}%  "
+                     f"{human_size(sent[0])}/{human_size(total_bytes)}")
+            info  = f"{human_size(speed)}/s  ETA {eta_s}" if speed else ""
+
+            def ui():
+                self._busy_bar(False)
+                self.progress_var.set(pct)
+                self._set_status(label, FG2)
+                self.speed_var.set(info)
+            self.after(0, ui)
+
+        def on_status(msg, busy=False):
+            def ui():
+                self._busy_bar(busy)
+                self.speed_var.set("")
+                self._set_status(f"[{cur['i'] + 1}/{total}] {cur['name']}: {msg}", FG2)
+            self.after(0, ui)
+
+        sender = HttpsSender(url, user, app_pw, self._ssl_ctx, self.cancel_flag,
+                             on_progress, on_status, log_line)
+        free = sender.connect()
+        log_line(f"HTTPS START files={total} bytes={total_bytes} to={url} /{remote}")
+        if free is not None and free < total_bytes:
+            raise Exception(f"not enough space in your Nextcloud quota: need {human_size(total_bytes)}, "
+                            f"free {human_size(free)}")
+
+        errors, ok, bad_items = [], 0, set()
+        for i, (local, rel) in enumerate(all_files):
+            if self.cancel_flag.is_set():
+                raise UploadCancelled()
+            cur["i"], cur["name"] = i, os.path.basename(local)
+            before = sent[0]
+            try:
+                how = sender.send(local, f"{remote}/{rel}" if remote else rel)
+                ok += 1
+                log_line(f"HTTPS OK ({how}) /{remote}/{rel}")
+            except UploadCancelled:
+                raise
+            except Exception as e:
+                errors.append(f"{rel}: {e}")
+                bad_items.add(rel.split("/", 1)[0])
+                log_line(f"HTTPS FILE ERROR {rel}: {type(e).__name__}: {e}")
+                sent[0] = before + os.path.getsize(local) if os.path.exists(local) else before
+                if isinstance(e, NetFail) or (isinstance(e, HttpFail) and e.code in (401, 507)):
+                    errors[-1] += " (stopped)"
+                    bad_items |= {r.split("/", 1)[0] for _, r in all_files[i:]}
+                    break                             # the next files would fail the same way
+
+        links, notes, failed, ssl_failed = [], [], [], False
+        cfg = getattr(self, "_share_cfg", None)
+        if cfg:
+            cfg["items"] = [n for n in cfg["items"] if n not in bad_items]   # only complete items
+            if cfg["items"]:
+                self.after(0, lambda: self._set_status("Creating share link…", FG2))
+                try:
+                    links, notes, failed, ssl_failed = self._create_share_links(cfg)
+                except Exception as e:
+                    notes, failed = [f"Share link failed: {e}"], list(cfg["items"])
+                    log_line(f"SHARE ERROR {e}")
+        self.after(0, lambda: self.progress_var.set(ok / total * 100))
+        self.after(0, lambda: self._finish(ok, total, errors, links, notes, failed, ssl_failed))
 
     def _finish(self, ok, total, errors, links=None, notes=None, failed=None, ssl_failed=False):
         self.speed_var.set("")
